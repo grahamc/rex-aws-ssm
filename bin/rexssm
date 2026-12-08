@@ -1,0 +1,190 @@
+#!/bin/sh
+# rexssm: the helper that the rexssm Rex plugin runs.
+#
+#   rexssm proxy [OPTIONS] HOST PORT USER   ssh ProxyCommand through AWS SSM
+#   rexssm shell [OPTIONS] TARGET           interactive SSM shell on TARGET
+#   rexssm login [OPTIONS]                  sign in with AWS SSO
+#   rexssm aws ARGS...                      run the aws CLI that rexssm uses
+#
+# Options:
+#   --profile NAME     AWS profile to use
+#   --region NAME      AWS region to use
+#   --alias NAME       ssh host alias (%n), to find the identity agent (proxy)
+#   --public-key FILE  public key to push with EC2 Instance Connect (proxy)
+#   --no-push-key      do not push a key with EC2 Instance Connect (proxy)
+#
+# Set REXSSM_AWS to use an aws CLI that is not on PATH.
+
+set -eu
+
+AWS=${REXSSM_AWS:-aws}
+export AWS_PAGER=""
+
+log() {
+  printf 'rexssm: %s\n' "$*" >&2
+}
+
+die() {
+  log "$@"
+  exit 1
+}
+
+usage() {
+  sed -n '2,17s/^# \{0,1\}//p' "$0" >&2
+  exit 2
+}
+
+ALIAS=""
+PUBKEY_FILE=""
+PUSH_KEY=1
+
+parse_options() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) [ $# -ge 2 ] || usage; export AWS_PROFILE="$2"; shift 2 ;;
+      --region) [ $# -ge 2 ] || usage; export AWS_REGION="$2"; shift 2 ;;
+      --alias) [ $# -ge 2 ] || usage; ALIAS="$2"; shift 2 ;;
+      --public-key) [ $# -ge 2 ] || usage; PUBKEY_FILE="$2"; shift 2 ;;
+      --no-push-key) PUSH_KEY=0; shift ;;
+      --) shift; break ;;
+      -*) log "unknown option: $1"; usage ;;
+      *) break ;;
+    esac
+  done
+  REST_COUNT=$#
+}
+
+# Make sure that AWS credentials work. Sign in with AWS SSO if they do not.
+# All output goes to stderr, because stdout is the ssh stream for proxy.
+ensure_credentials() {
+  if err=$("$AWS" sts get-caller-identity 2>&1 >/dev/null); then
+    return 0
+  fi
+  case "$err" in
+    *[Ss][Ss][Oo]*)
+      log "AWS SSO sign-in needed for profile ${AWS_PROFILE:-default}. Opening a browser..."
+      "$AWS" sso login >&2 </dev/null || die "AWS SSO sign-in failed"
+      ;;
+    *)
+      die "AWS credentials do not work: $err"
+      ;;
+  esac
+}
+
+expand_path() {
+  # shellcheck disable=SC2088 # The tilde is matched, not expanded.
+  case "$1" in
+    "~") printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s/%s\n' "$HOME" "${1#\~/}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# Print the first value of an ssh -G option for the host alias.
+ssh_option() {
+  [ -n "$ALIAS" ] || return 0
+  ssh -G "$ALIAS" 2>/dev/null | awk -v key="$1" '
+    $1 == key { sub(/^[^ ]+ /, ""); print; exit }'
+}
+
+# Print the public key to push with EC2 Instance Connect.
+# Order: --public-key, the first key in the agent ssh uses, IdentityFile.pub.
+find_public_key() {
+  if [ -n "$PUBKEY_FILE" ]; then
+    head -n 1 "$(expand_path "$PUBKEY_FILE")"
+    return 0
+  fi
+
+  agent=$(ssh_option identityagent)
+  case "$agent" in
+    none) agent="" ;;
+    "" | SSH_AUTH_SOCK) agent=${SSH_AUTH_SOCK:-} ;;
+    \$*) eval "agent=\${${agent#\$}:-}" ;;
+    *) agent=$(expand_path "$agent") ;;
+  esac
+  if [ -n "$agent" ]; then
+    key=$(SSH_AUTH_SOCK="$agent" ssh-add -L 2>/dev/null | grep -E '^(ssh-|ecdsa-|sk-)' | head -n 1 || true)
+    if [ -n "$key" ]; then
+      printf '%s\n' "$key"
+      return 0
+    fi
+  fi
+
+  if [ -n "$ALIAS" ]; then
+    ssh -G "$ALIAS" 2>/dev/null | awk '$1 == "identityfile" { sub(/^[^ ]+ /, ""); print }' |
+      while IFS= read -r file; do
+        file=$(expand_path "$file")
+        if [ -r "$file.pub" ]; then
+          head -n 1 "$file.pub"
+          break
+        fi
+      done
+  fi
+}
+
+# Push a public key to the instance for 60 seconds. Failure is not fatal:
+# the instance can already know the key, for example from its EC2 key pair.
+push_key() {
+  instance="$1"
+  user="$2"
+  case "$instance" in
+    i-*) ;;
+    *) return 0 ;; # EC2 Instance Connect is for EC2 instances only.
+  esac
+  key=$(find_public_key || true)
+  if [ -z "$key" ]; then
+    log "no public key found to push with EC2 Instance Connect; using the keys the instance has"
+    return 0
+  fi
+  if ! err=$("$AWS" ec2-instance-connect send-ssh-public-key \
+    --instance-id "$instance" \
+    --instance-os-user "$user" \
+    --ssh-public-key "$key" 2>&1 >/dev/null); then
+    log "EC2 Instance Connect did not accept the key; using the keys the instance has: $err"
+  fi
+}
+
+cmd_proxy() {
+  parse_options "$@"
+  shift $(($# - REST_COUNT))
+  [ $# -eq 3 ] || usage
+  instance="$1"
+  port="$2"
+  user="$3"
+
+  ensure_credentials
+  if [ "$PUSH_KEY" = 1 ]; then
+    push_key "$instance" "$user"
+  fi
+  exec "$AWS" ssm start-session \
+    --target "$instance" \
+    --document-name AWS-StartSSHSession \
+    --parameters "portNumber=$port"
+}
+
+cmd_shell() {
+  parse_options "$@"
+  shift $(($# - REST_COUNT))
+  [ $# -eq 1 ] || usage
+  ensure_credentials
+  exec "$AWS" ssm start-session --target "$1"
+}
+
+cmd_login() {
+  parse_options "$@"
+  shift $(($# - REST_COUNT))
+  [ $# -eq 0 ] || usage
+  exec "$AWS" sso login
+}
+
+[ $# -ge 1 ] || usage
+command="$1"
+shift
+case "$command" in
+  proxy) cmd_proxy "$@" ;;
+  shell) cmd_shell "$@" ;;
+  login) cmd_login "$@" ;;
+  aws) exec "$AWS" "$@" ;;
+  -h | --help | help) usage ;;
+  *) log "unknown command: $command"; usage ;;
+esac
