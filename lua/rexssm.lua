@@ -622,6 +622,16 @@ local function ask_or_stop(answer, why)
   fail("cannot ask: " .. tostring(why))
 end
 
+-- Ask for text that has a good default. Where nobody can be asked, such as
+-- in a script, use the default.
+local function ask_text(opts)
+  local answer, why = rex.ui.input(opts)
+  if answer == nil and (why == "unsupported" or why == "no_client") and opts.value then
+    return opts.value
+  end
+  return ask_or_stop(answer, why)
+end
+
 local function choose_profile(args, state)
   if args.profile and args.profile ~= "" then
     return args.profile, true
@@ -860,11 +870,11 @@ local function action_add_host(ctx, args)
 
   local label = args.label
   if not label or label == "" then
-    label = ask_or_stop(rex.ui.input({
+    label = ask_text({
       title = "Rex host label for " .. t.id,
       value = t.name or t.id,
       confirm = "Next",
-    }))
+    })
     if label == nil then
       return
     end
@@ -879,11 +889,11 @@ local function action_add_host(ctx, args)
 
   local user = args.user
   if not user or user == "" then
-    user = ask_or_stop(rex.ui.input({
+    user = ask_text({
       title = "ssh user on " .. (t.name or t.id),
       value = default_user(t.platform),
       confirm = "Add Host",
-    }))
+    })
     if user == nil then
       return
     end
