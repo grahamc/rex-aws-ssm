@@ -766,7 +766,7 @@ local function choose_target(ctx, args, state)
         .. table.concat(regions, ", ")
         .. " for profile "
         .. (profile or "default")
-        .. ". Type an instance ID to use one anyway."
+        .. ". Check the profile and the region, or pass instance=ID."
     )
   end
 
