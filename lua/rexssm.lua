@@ -485,7 +485,9 @@ local function in_local_session(ctx, what)
   end
 end
 
-local function open_window(label, command, opts)
+-- Open a tab in the action's session, and show it in the app that ran the
+-- action.
+local function open_window(ctx, label, command, opts)
   opts = opts or {}
   local options = { command = command }
   if opts.shell_none then
@@ -504,10 +506,18 @@ local function open_window(label, command, opts)
   if not w then
     fail("cannot open a tab: " .. tostring(err))
   end
+  if ctx.client_id and w.window_id then
+    -- Raises an error when there is no client to ask, such as from the CLI.
+    pcall(rex.client.queue, "session.select", {
+      session_id = ctx.session_id,
+      window_id = w.window_id,
+    })
+  end
   return w
 end
 
--- Open a tab to sign in with AWS SSO, then stop the action.
+-- Open a tab to sign in with AWS SSO. The caller then stops the action
+-- without an error, so that the app still shows the tab.
 local function sso_login_and_stop(ctx, profile)
   in_local_session(ctx, "AWS SSO sign-in")
   local cmd = { bin(), "login" }
@@ -515,11 +525,11 @@ local function sso_login_and_stop(ctx, profile)
     cmd[#cmd + 1] = "--profile"
     cmd[#cmd + 1] = profile
   end
-  open_window("AWS sign-in", cmd, { shell_none = true })
-  fail(
-    "AWS SSO sign-in needed for profile "
-      .. (profile or "default")
-      .. ". Finish it in the new tab, then run the action again."
+  cmd[#cmd + 1] = "--then-say"
+  open_window(ctx, "AWS sign-in", cmd, { shell_none = true, keep_open = true })
+  rex.log(
+    "info",
+    "rexssm: AWS SSO sign-in needed for profile " .. (profile or "default")
   )
 end
 
@@ -569,6 +579,7 @@ local function list_instances(ctx, profile, regions)
     if not ssm then
       if login then
         sso_login_and_stop(ctx, profile)
+        return nil
       end
       errors[#errors + 1] = job.region .. ": " .. tostring(err)
     else
@@ -723,7 +734,11 @@ local function choose_target(ctx, args, state)
   if args.instance and args.instance ~= "" then
     local target = { profile = profile, region = regions[1], id = args.instance }
     -- Look up the instance to learn its name and platform. Best effort.
-    for _, i in ipairs(list_instances(ctx, profile, regions)) do
+    local found = list_instances(ctx, profile, regions)
+    if not found then
+      return nil
+    end
+    for _, i in ipairs(found) do
       if i.id == args.instance then
         target = i
         target.profile = profile
@@ -734,6 +749,9 @@ local function choose_target(ctx, args, state)
   end
 
   local instances = list_instances(ctx, profile, regions)
+  if not instances then
+    return nil
+  end
   local by_id = {}
   local items = {}
   for _, i in ipairs(instances) do
@@ -828,7 +846,7 @@ end
 
 local function install_rex(ctx, h)
   in_local_session(ctx, "Installing Rex")
-  return open_window("Install Rex: " .. h.alias, {
+  return open_window(ctx, "Install Rex: " .. h.alias, {
     "rex",
     "server",
     "install",
@@ -857,7 +875,7 @@ local function action_shell(ctx, args)
     cmd[#cmd + 1] = t.region
   end
   cmd[#cmd + 1] = t.id
-  local w = open_window(t.name or t.id, cmd, { shell_none = true })
+  local w = open_window(ctx, t.name or t.id, cmd, { shell_none = true })
   return { instance = t.id, window_id = w.window_id, block_ids = w.block_ids }
 end
 
@@ -1024,7 +1042,8 @@ local function action_login(ctx, args)
     cmd[#cmd + 1] = "--profile"
     cmd[#cmd + 1] = profile
   end
-  local w = open_window("AWS sign-in", cmd, { shell_none = true })
+  cmd[#cmd + 1] = "--then-say"
+  local w = open_window(ctx, "AWS sign-in", cmd, { shell_none = true, keep_open = true })
   return { profile = profile, window_id = w.window_id }
 end
 

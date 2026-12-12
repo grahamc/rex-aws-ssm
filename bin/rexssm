@@ -12,6 +12,7 @@
 #   --alias NAME       ssh host alias (%n), to find the identity agent (proxy)
 #   --public-key FILE  public key to push with EC2 Instance Connect (proxy)
 #   --no-push-key      do not push a key with EC2 Instance Connect (proxy)
+#   --then-say         say what to do next after signing in (login)
 #
 # Set REXSSM_AWS to use an aws CLI that is not on PATH.
 
@@ -30,13 +31,14 @@ die() {
 }
 
 usage() {
-  sed -n '2,17s/^# \{0,1\}//p' "$0" >&2
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" >&2
   exit 2
 }
 
 ALIAS=""
 PUBKEY_FILE=""
 PUSH_KEY=1
+THEN_SAY=0
 
 parse_options() {
   while [ $# -gt 0 ]; do
@@ -46,6 +48,7 @@ parse_options() {
       --alias) [ $# -ge 2 ] || usage; ALIAS="$2"; shift 2 ;;
       --public-key) [ $# -ge 2 ] || usage; PUBKEY_FILE="$2"; shift 2 ;;
       --no-push-key) PUSH_KEY=0; shift ;;
+      --then-say) THEN_SAY=1; shift ;;
       --) shift; break ;;
       -*) log "unknown option: $1"; usage ;;
       *) break ;;
@@ -174,7 +177,15 @@ cmd_login() {
   parse_options "$@"
   shift $(($# - REST_COUNT))
   [ $# -eq 0 ] || usage
-  exec "$AWS" sso login
+  if [ "$THEN_SAY" = 0 ]; then
+    exec "$AWS" sso login
+  fi
+  if "$AWS" sso login; then
+    printf '\nSigned in. Close this tab, then run the AWS SSM action again.\n'
+  else
+    printf '\nAWS SSO sign-in failed.\n'
+    exit 1
+  fi
 }
 
 [ $# -ge 1 ] || usage

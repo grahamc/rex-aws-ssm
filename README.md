@@ -47,6 +47,8 @@ For each connection, the `rexssm proxy` command does these steps:
 The `ssm_shell` action does not use ssh.
 It starts `aws ssm start-session` in a new tab.
 
+When an action opens a tab, the Rex app that ran the action shows that tab.
+
 ## Requirements
 
 - Rex on macOS or Linux.
